@@ -1,12 +1,44 @@
 # Personal Records Intelligence API
 
-FastAPI backend for the Personal Records Intelligence MVP.
+FastAPI backend for the Personal Records Intelligence MVP: a local-first service
+for indexing personal records and asking source-grounded questions over them.
 
 ## Demo
 
 Lightweight product preview:
 
 ![Personal Records Intelligence demo](docs/assets/demo/personal_records_intelligence_demo_light.gif)
+
+## Current Status
+
+This service is an MVP backend for a single-user, single-machine local app. It
+is useful today for browser-uploaded records, local text extraction, DuckDB
+indexing, optional Ollama embeddings, and source-backed chat answers.
+
+Implemented today:
+
+- health and dependency configuration metadata
+- browser-uploaded folder and file ingestion
+- local example-document ingestion
+- text extraction for PDF, TXT, Markdown, CSV, and JSON files
+- local artifact storage under `data/`
+- DuckDB persistence for folders, documents, chunks, embeddings, conversations,
+  and chat messages
+- grounded chat responses with source excerpts
+- streaming chat responses as newline-delimited JSON events
+- folder, document, and conversation listing/deletion helpers for the UI
+
+Not implemented yet:
+
+- multi-user accounts, sync, or hosted deployment support
+- OCR for scanned or image-only documents
+- normalized facts, deterministic calculators, or persisted calculation traces
+- background ingestion jobs with durable progress state
+- production-grade readiness, monitoring, or audit trails
+
+The architecture docs describe both the current MVP and the target system. Treat
+facts, validators, calculators, and query traces as roadmap direction unless the
+code or API contract says otherwise.
 
 ## What This Repo Runs
 
@@ -95,12 +127,12 @@ To reset local indexed data, stop the API container and clear `data/`.
 
 ## What Exists Today
 
-- `GET /health_check`
-- document ingestion and local example loading
-- local chat over indexed records
-- source-backed evidence inspection
-- DuckDB startup initialization
-- Ollama configuration for local generation and embeddings
+- `GET /health_check` for service, DuckDB, and Ollama configuration metadata
+- document ingestion from browser uploads and local example files
+- local chat over indexed records, with conversation persistence
+- source excerpts returned with chat answers
+- DuckDB startup initialization and local artifact storage
+- optional embedding storage when Ollama embedding calls succeed
 - OpenAPI docs at `/docs`
 - local Python development through Poetry
 - AI-friendly repository markdown files for onboarding and safe iteration
@@ -112,6 +144,12 @@ To reset local indexed data, stop the API container and clear `data/`.
 - `POST /api/library/examples/sync`
 - `POST /api/library/folders/upload`
 - `GET /api/library/folders`
+- `DELETE /api/library/folders/{folder_name}`
+- `DELETE /api/library/documents/{document_id}`
+- `GET /api/library/documents/{document_id}/file`
+- `GET /api/chat/conversations`
+- `GET /api/chat/conversations/{conversation_id}`
+- `DELETE /api/chat/conversations/{conversation_id}`
 - `POST /api/chat/answers`
 - `POST /api/chat/answers/stream`
 
@@ -147,7 +185,9 @@ To reset local indexed data, stop the API container and clear `data/`.
 
 ## Next Suggested Backend Steps
 
-1. Improve structured extraction for financial and admin records.
-2. Add OCR support for scanned PDFs and image-heavy files.
-3. Add stronger evaluation and citation confidence workflows.
-4. Expand beyond documents into bookmarks and screenshots.
+1. Make health checks reflect dependency readiness, not only configuration.
+2. Make embedding failures visible in ingestion status and tests.
+3. Add background ingestion job state so larger uploads do not block requests.
+4. Improve structured extraction for financial and admin records.
+5. Add OCR support for scanned PDFs and image-heavy files.
+6. Add stronger evaluation, citation confidence, and audit-trace workflows.
