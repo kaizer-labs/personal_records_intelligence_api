@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 from typing import Iterator
 
+from app.repositories.audit import AuditRepository
 from app.repositories.conversations import ConversationRepository
 from app.schemas.chat import (
     ChatConversationDetailResponse,
@@ -35,12 +36,16 @@ class RankedChunk:
     chunk_id: str
     document_id: str
     folder_name: str
+    folder_origin: str
     document_name: str
     relative_path: str
     text: str
     score: float
     lexical_score: float
     semantic_score: float
+    body_lexical_score: float = 0.0
+    metadata_lexical_score: float = 0.0
+    open_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +64,8 @@ class PreparedChatOutcome:
     user_prompt: str | None = None
     query_intents: set[str] = field(default_factory=set)
     sources: list[ChatSource] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    answer_mode: str = "retrieval"
     immediate_response: ChatResponse | None = None
 
 
@@ -66,10 +73,12 @@ class ChatService:
     def __init__(
         self,
         conversation_repository: ConversationRepository,
+        audit_repository: AuditRepository,
         library_service: LibraryService,
         ollama_client: OllamaClient,
     ) -> None:
         self._conversations = conversation_repository
+        self._audit = audit_repository
         self._library_service = library_service
         self._ollama_client = ollama_client
 
@@ -118,6 +127,7 @@ class ChatService:
                     ChatSource(**source_payload)
                     for source_payload in json.loads(row.sources_json)
                 ],
+                warnings=json.loads(row.warnings_json),
                 created_at=self._serialize_timestamp(row.created_at),
             )
             for row in message_rows
@@ -134,11 +144,14 @@ class ChatService:
         question: str,
         folder_names: list[str],
         conversation_id: str | None = None,
+        model: str | None = None,
     ) -> ChatResponse:
+        selected_model = self._ollama_client.resolve_chat_model(model)
         prepared = self._prepare_chat_outcome(
             question=question,
             folder_names=folder_names,
             conversation_id=conversation_id,
+            model=selected_model,
         )
         self._append_message(
             conversation_id=prepared.conversation.conversation_id,
@@ -148,11 +161,17 @@ class ChatService:
         )
         if prepared.immediate_response is not None:
             self._append_response_message(prepared.immediate_response)
+            self._record_query_run(
+                question=question,
+                prepared=prepared,
+                response=prepared.immediate_response,
+            )
             return prepared.immediate_response
 
         result = self._ollama_client.chat(
             system_prompt=prepared.system_prompt or "",
             user_prompt=prepared.user_prompt or "",
+            model=selected_model,
         )
         response = self._build_chat_response(
             prepared=prepared,
@@ -160,6 +179,11 @@ class ChatService:
             model=result.model,
         )
         self._append_response_message(response)
+        self._record_query_run(
+            question=question,
+            prepared=prepared,
+            response=response,
+        )
         return response
 
     def stream_answer_question(
@@ -168,11 +192,14 @@ class ChatService:
         question: str,
         folder_names: list[str],
         conversation_id: str | None = None,
+        model: str | None = None,
     ) -> Iterator[str]:
+        selected_model = self._ollama_client.resolve_chat_model(model)
         prepared = self._prepare_chat_outcome(
             question=question,
             folder_names=folder_names,
             conversation_id=conversation_id,
+            model=selected_model,
         )
         self._append_message(
             conversation_id=prepared.conversation.conversation_id,
@@ -190,8 +217,14 @@ class ChatService:
                     "conversation_title": prepared.immediate_response.conversation_title,
                     "selected_folders": prepared.immediate_response.selected_folders,
                     "sources": self._serialize_sources(prepared.immediate_response.sources),
+                    "warnings": prepared.immediate_response.warnings,
                     "model": prepared.immediate_response.model,
                 },
+            )
+            self._record_query_run(
+                question=question,
+                prepared=prepared,
+                response=prepared.immediate_response,
             )
             yield self._serialize_stream_event(
                 "final",
@@ -206,17 +239,19 @@ class ChatService:
                 "conversation_title": prepared.conversation.title,
                 "selected_folders": prepared.folder_names,
                 "sources": self._serialize_sources(prepared.sources),
-                "model": self._ollama_client.chat_model,
+                "warnings": prepared.warnings,
+                "model": selected_model,
             },
         )
 
-        response_model = self._ollama_client.chat_model
+        response_model = selected_model
         answer_parts: list[str] = []
 
         try:
             for delta in self._ollama_client.chat_stream(
                 system_prompt=prepared.system_prompt or "",
                 user_prompt=prepared.user_prompt or "",
+                model=selected_model,
             ):
                 response_model = delta.model or response_model
                 if delta.content:
@@ -240,6 +275,11 @@ class ChatService:
             model=response_model,
         )
         self._append_response_message(response)
+        self._record_query_run(
+            question=question,
+            prepared=prepared,
+            response=response,
+        )
         yield self._serialize_stream_event("final", self._response_payload(response))
 
     def _rank_chunks(
@@ -247,12 +287,16 @@ class ChatService:
         *,
         question: str,
         chunks: list[ChunkRecord],
-    ) -> list[RankedChunk]:
+    ) -> tuple[list[RankedChunk], list[str]]:
         query_embedding: list[float] | None = None
+        warnings: list[str] = []
         try:
             query_embedding = self._ollama_client.embed_text(question)
         except OllamaServiceError:
             query_embedding = None
+            warnings.append(
+                "Semantic ranking is temporarily unavailable; results are using lexical matching only."
+            )
 
         ranked = [
             self._build_ranked_chunk(
@@ -266,9 +310,9 @@ class ChatService:
         ranked.sort(key=lambda item: item.score, reverse=True)
         positive_matches = [chunk for chunk in ranked if chunk.score > 0]
         if positive_matches:
-            return positive_matches
+            return positive_matches, warnings
 
-        return ranked[:4]
+        return ranked[:4], warnings
 
     def _select_context_chunks(
         self,
@@ -315,6 +359,8 @@ class ChatService:
         *,
         conversation: ConversationRecord,
         folder_names: list[str],
+        model: str,
+        warnings: list[str] | None = None,
     ) -> ChatResponse:
         return ChatResponse(
             conversation_id=conversation.conversation_id,
@@ -323,9 +369,10 @@ class ChatService:
                 "No relevant records found for that question in the selected folders. "
                 "Try asking about details that appear in the documents, such as dates, amounts, people, obligations, or summaries."
             ),
-            model=self._ollama_client.chat_model,
+            model=model,
             selected_folders=folder_names,
             sources=[],
+            warnings=list(warnings or []),
         )
 
     def _should_return_no_records(
@@ -344,16 +391,24 @@ class ChatService:
 
         top_ranked_chunks = ranked_chunks[:5]
         top_lexical = max(chunk.lexical_score for chunk in top_ranked_chunks)
+        top_body_lexical = max(chunk.body_lexical_score for chunk in top_ranked_chunks)
+        top_metadata_lexical = max(
+            chunk.metadata_lexical_score for chunk in top_ranked_chunks
+        )
         top_semantic = max(chunk.semantic_score for chunk in top_ranked_chunks)
         top_score = max(chunk.score for chunk in top_ranked_chunks)
 
-        if top_lexical >= 1.0:
+        if top_body_lexical >= 1.0:
             return False
 
         if looks_like_document_request(question):
-            return top_semantic < 0.32 and top_score < 0.9
+            return (
+                top_semantic < 0.32
+                and top_score < 0.9
+                and top_metadata_lexical < 8.0
+            )
 
-        return top_semantic < 0.45 and top_score < 1.0
+        return top_semantic < 0.45 and top_body_lexical < 1.0
 
     def _prepare_chat_outcome(
         self,
@@ -361,8 +416,10 @@ class ChatService:
         question: str,
         folder_names: list[str],
         conversation_id: str | None,
+        model: str,
     ) -> PreparedChatOutcome:
         normalized_folders = self._normalize_folder_names(folder_names)
+        warnings: list[str] = []
         conversation = self._load_existing_conversation(
             conversation_id=conversation_id,
             folder_names=normalized_folders,
@@ -393,13 +450,17 @@ class ChatService:
                     conversation_id=persisted_conversation.conversation_id,
                     conversation_title=persisted_conversation.title,
                     answer="I don't have any indexed documents yet. Add a folder or load the example document first.",
-                    model=self._ollama_client.chat_model,
+                    model=model,
                     selected_folders=normalized_folders,
                     sources=[],
+                    warnings=["No indexed documents are available yet."],
                 ),
+                warnings=["No indexed documents are available yet."],
+                answer_mode="no_documents",
             )
 
         if is_explicitly_off_topic(question):
+            warnings.append("No relevant evidence was found in the selected folders.")
             return PreparedChatOutcome(
                 conversation=persisted_conversation,
                 folder_names=normalized_folders,
@@ -407,15 +468,21 @@ class ChatService:
                 immediate_response=self._build_no_records_response(
                     conversation=persisted_conversation,
                     folder_names=normalized_folders,
+                    model=model,
+                    warnings=warnings,
                 ),
+                warnings=warnings,
+                answer_mode="no_records",
             )
 
-        ranked_chunks = self._rank_chunks(question=question, chunks=chunks)
+        ranked_chunks, ranking_warnings = self._rank_chunks(question=question, chunks=chunks)
+        warnings.extend(ranking_warnings)
         if self._should_return_no_records(
             question=question,
             ranked_chunks=ranked_chunks,
             prior_messages=prior_messages,
         ):
+            warnings.append("No relevant evidence was found in the selected folders.")
             return PreparedChatOutcome(
                 conversation=persisted_conversation,
                 folder_names=normalized_folders,
@@ -423,7 +490,11 @@ class ChatService:
                 immediate_response=self._build_no_records_response(
                     conversation=persisted_conversation,
                     folder_names=normalized_folders,
+                    model=model,
+                    warnings=warnings,
                 ),
+                warnings=warnings,
+                answer_mode="no_records",
             )
 
         top_chunks = self._select_context_chunks(
@@ -439,7 +510,11 @@ class ChatService:
                 immediate_response=self._build_no_records_response(
                     conversation=persisted_conversation,
                     folder_names=normalized_folders,
+                    model=model,
+                    warnings=warnings,
                 ),
+                warnings=warnings,
+                answer_mode="no_records",
             )
 
         query_intents = detect_query_intents(question)
@@ -456,6 +531,8 @@ class ChatService:
             ),
             query_intents=query_intents,
             sources=self._build_sources(question=question, top_chunks=top_chunks),
+            warnings=warnings,
+            answer_mode="retrieval",
         )
 
     def _build_system_prompt(self, query_intents: set[str]) -> str:
@@ -512,6 +589,7 @@ class ChatService:
                         f"Folder: {chunk.folder_name}",
                         f"Document: {chunk.document_name}",
                         f"Path: {chunk.relative_path}",
+                        *([f"URL: {chunk.open_url}"] if chunk.open_url else []),
                         "Excerpt:",
                         build_excerpt(chunk.text, question, max_chars=420),
                     ]
@@ -570,6 +648,7 @@ class ChatService:
                 relative_path=chunk.relative_path,
                 excerpt=build_excerpt(chunk.text, question),
                 score=round(chunk.score, 2),
+                open_url=chunk.open_url,
             )
             for chunk in top_chunks
         ]
@@ -588,6 +667,7 @@ class ChatService:
             model=model,
             selected_folders=prepared.folder_names,
             sources=prepared.sources,
+            warnings=prepared.warnings,
         )
 
     def _build_ranked_chunk(
@@ -597,29 +677,80 @@ class ChatService:
         chunk: ChunkRecord,
         query_embedding: list[float] | None,
     ) -> RankedChunk:
-        lexical_score = score_text(
+        metadata_lexical_score = score_text(
             question,
-            f"{chunk.document_name}\n{chunk.relative_path}\n{chunk.text}",
-        ) + max(0.0, 1.0 - (chunk.chunk_index * 0.05))
+            f"{chunk.document_name}\n{chunk.relative_path}",
+        )
+        body_lexical_score = score_text(question, chunk.text)
+        lexical_score = metadata_lexical_score + body_lexical_score
+        position_bonus = max(0.0, 1.0 - (chunk.chunk_index * 0.05))
         semantic_score = (
             cosine_similarity(query_embedding, chunk.embedding)
             if query_embedding and chunk.embedding
             else 0.0
         )
+        bookmark_noise_penalty = self._bookmark_noise_penalty(
+            chunk=chunk,
+            body_lexical_score=body_lexical_score,
+        )
         lexical_component = min(lexical_score / 8.0, 1.5)
         semantic_component = max(semantic_score, 0.0) * 4.5
+        position_component = position_bonus * 0.15
 
         return RankedChunk(
             chunk_id=chunk.chunk_id,
             document_id=chunk.document_id,
             folder_name=chunk.folder_name,
+            folder_origin=chunk.folder_origin,
             document_name=chunk.document_name,
             relative_path=chunk.relative_path,
             text=chunk.text,
-            score=lexical_component + semantic_component,
+            score=max(
+                0.0,
+                lexical_component + semantic_component + position_component - bookmark_noise_penalty,
+            ),
             lexical_score=lexical_score,
             semantic_score=semantic_score,
+            body_lexical_score=body_lexical_score,
+            metadata_lexical_score=metadata_lexical_score,
+            open_url=chunk.open_url,
         )
+
+    def _bookmark_noise_penalty(
+        self,
+        *,
+        chunk: ChunkRecord,
+        body_lexical_score: float,
+    ) -> float:
+        if chunk.folder_origin != "bookmark_import":
+            return 0.0
+
+        signal_text = " ".join(
+            value
+            for value in (chunk.document_name, chunk.relative_path, chunk.open_url or "")
+            if value
+        ).lower()
+        shell_markers = (
+            "login",
+            "sign-in",
+            "signin",
+            "dashboard",
+            "portal",
+            "feed",
+            "/home",
+            "home.html",
+            "/auth",
+            "oauth",
+            "sso",
+        )
+        if any(marker in signal_text for marker in shell_markers):
+            if body_lexical_score < 2.0 and count_currency_values(chunk.text) == 0 and count_date_values(chunk.text) == 0:
+                return 0.9
+
+        if len(chunk.text.split()) < 35 and body_lexical_score < 1.0:
+            return 0.25
+
+        return 0.0
 
     def _fingerprint_chunk_text(self, text: str) -> str:
         collapsed = " ".join(text.lower().split())
@@ -688,6 +819,7 @@ class ChatService:
                     ChatSource(**source_payload)
                     for source_payload in json.loads(row.sources_json)
                 ],
+                warnings=json.loads(row.warnings_json),
                 created_at=self._serialize_timestamp(row.created_at),
             )
             for row in rows
@@ -701,6 +833,7 @@ class ChatService:
             content=response.answer,
             meta=f"{response.model} • {source_count} source{'' if source_count == 1 else 's'}",
             sources=response.sources,
+            warnings=response.warnings,
         )
 
     def _append_message(
@@ -711,6 +844,7 @@ class ChatService:
         content: str,
         meta: str | None = None,
         sources: list[ChatSource] | None = None,
+        warnings: list[str] | None = None,
     ) -> None:
         self._conversations.append_message(
             conversation_id=conversation_id,
@@ -718,6 +852,7 @@ class ChatService:
             content=content,
             meta=meta,
             sources_json=json.dumps(self._serialize_sources(sources or [])),
+            warnings_json=json.dumps(warnings or []),
         )
 
     def _build_history_block(self, messages: list[ChatMessage]) -> str:
@@ -798,6 +933,7 @@ class ChatService:
                 "relative_path": source.relative_path,
                 "excerpt": source.excerpt,
                 "score": source.score,
+                "open_url": source.open_url,
             }
             for source in sources
         ]
@@ -810,6 +946,7 @@ class ChatService:
             "model": response.model,
             "selected_folders": response.selected_folders,
             "sources": self._serialize_sources(response.sources),
+            "warnings": response.warnings,
         }
 
     def _normalize_folder_names(self, folder_names: list[str]) -> list[str]:
@@ -838,3 +975,52 @@ class ChatService:
         if isinstance(value, datetime):
             return value.isoformat()
         return str(value)
+
+    def _record_query_run(
+        self,
+        *,
+        question: str,
+        prepared: PreparedChatOutcome,
+        response: ChatResponse,
+    ) -> None:
+        query_run_id = self._audit.create_query_run(
+            conversation_id=response.conversation_id,
+            question=question,
+            selected_folders=response.selected_folders,
+            query_type="semantic_search",
+            answer_mode=prepared.answer_mode,
+            model=response.model,
+            answer_text=response.answer,
+            status="completed",
+            warning_count=len(response.warnings),
+        )
+
+        for index, source in enumerate(response.sources, start=1):
+            self._audit.add_query_run_source(
+                query_run_id=query_run_id,
+                citation_index=index,
+                document_id=source.document_id,
+                folder_name=source.folder_name,
+                document_name=source.document_name,
+                relative_path=source.relative_path,
+                excerpt=source.excerpt,
+                score=source.score,
+                open_url=source.open_url,
+            )
+
+        for warning in response.warnings:
+            self._audit.add_query_run_warning(
+                query_run_id=query_run_id,
+                message=warning,
+            )
+
+        self._audit.add_answer_validation(
+            query_run_id=query_run_id,
+            validator_name="chat_response_contract",
+            status="passed" if response.answer.strip() else "failed",
+            details={
+                "source_count": len(response.sources),
+                "warning_count": len(response.warnings),
+                "answer_mode": prepared.answer_mode,
+            },
+        )

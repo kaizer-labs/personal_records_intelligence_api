@@ -97,6 +97,8 @@ def test_sync_browser_uploads_and_manage_documents(
     assert folders[0].name == "Finance"
     assert folders[0].document_count == 2
     assert folders[0].chunk_count >= 2
+    assert all(document.processing_status == "completed" for document in folders[0].documents)
+    assert all(document.embedding_status == "completed" for document in folders[0].documents)
 
     chunks = service.search_chunks(folder_names=["Finance"])
     assert len(chunks) >= 2
@@ -174,10 +176,55 @@ def test_extract_text_pdf_branch_and_embedding_failure(
         ]
     )
     assert pdf_response.processed_files[0].status == "ingested"
+    assert pdf_response.processed_files[0].warning is not None
 
     chunks = service.search_chunks(folder_names=["Scans"])
     assert len(chunks) >= 1
     assert all(chunk.embedding is None for chunk in chunks)
+    folder = service.list_folders().folders[0]
+    assert folder.documents[0].processing_status == "partial"
+    assert folder.documents[0].embedding_status == "failed"
+    assert folder.documents[0].warning is not None
+
+
+def test_html_ingestion_prefers_readable_article_text(
+    database: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    service = build_library_service(database, tmp_path)
+
+    response = service.sync_browser_uploads(
+        [
+            IngestFile(
+                relative_path="Research/big-data-guide.html",
+                filename="big-data-guide.html",
+                content_type="text/html",
+                data=b"""
+                <html>
+                  <head><title>Big Data Guide</title></head>
+                  <body>
+                    <nav>Menu Toggle Login Pricing</nav>
+                    <main class="article-body">
+                      <article>
+                        <h1>Big Data Guide</h1>
+                        <p>Use Kafka for streaming pipelines.</p>
+                        <p>Use Spark for distributed transformations.</p>
+                      </article>
+                    </main>
+                    <footer>Privacy Policy</footer>
+                  </body>
+                </html>
+                """,
+            )
+        ]
+    )
+
+    assert response.processed_files[0].status == "ingested"
+    chunks = service.search_chunks(folder_names=["Research"])
+    combined_text = " ".join(chunk.text for chunk in chunks)
+    assert "Use Kafka for streaming pipelines" in combined_text
+    assert "Use Spark for distributed transformations" in combined_text
+    assert "Menu Toggle Login Pricing" not in combined_text
 
 
 def test_document_file_validation_and_small_helpers(
@@ -208,4 +255,3 @@ def test_document_file_validation_and_small_helpers(
     assert service._slugify("   ") == "document"
     assert service._serialize_timestamp(datetime(2026, 4, 12, 9, 30, 0)) == "2026-04-12T09:30:00"
     assert service._serialize_timestamp("raw") == "raw"
-

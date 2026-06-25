@@ -20,11 +20,13 @@ from app.schemas.library import (
     ProcessedFileResult,
 )
 from app.services.ollama import OllamaClient, OllamaServiceError
-from app.services.text_processing import chunk_text, normalize_text
+from app.services.text_processing import chunk_text, extract_readable_html, normalize_text
 
 
 SUPPORTED_EXTENSIONS = {
     ".pdf": "application/pdf",
+    ".html": "text/html",
+    ".htm": "text/html",
     ".txt": "text/plain",
     ".md": "text/markdown",
     ".csv": "text/csv",
@@ -38,6 +40,7 @@ class IngestFile:
     filename: str
     content_type: str
     data: bytes
+    source_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -45,12 +48,14 @@ class ChunkRecord:
     chunk_id: str
     document_id: str
     folder_name: str
+    folder_origin: str
     document_name: str
     relative_path: str
     text: str
     chunk_index: int
     embedding: list[float] | None
     embedding_model: str | None
+    open_url: str | None
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,10 @@ class LibraryService:
                 media_type=row.media_type,
                 char_count=row.char_count,
                 chunk_count=row.chunk_count,
+                processing_status=row.processing_status,
+                embedding_status=row.embedding_status,
+                warning=row.warning,
+                open_url=row.open_url,
                 updated_at=self._serialize_timestamp(row.updated_at),
             )
             documents_by_folder.setdefault(folder_name, []).append(document)
@@ -173,6 +182,21 @@ class LibraryService:
         folders = self.list_folders()
         return FolderSyncResponse(folders=folders.folders, processed_files=processed_files)
 
+    def ingest_file_to_folder(
+        self,
+        *,
+        folder_name: str,
+        origin: str,
+        file: IngestFile,
+    ) -> ProcessedFileResult:
+        result = self._sync_folder_batch(
+            folder_name=folder_name,
+            origin=origin,
+            files=[file],
+            prune_missing_documents=False,
+        )
+        return result.processed_files[0]
+
     def search_chunks(
         self,
         *,
@@ -188,15 +212,43 @@ class LibraryService:
                 chunk_id=row.chunk_id,
                 document_id=row.document_id,
                 folder_name=row.folder_name,
+                folder_origin=row.folder_origin,
                 document_name=row.document_name,
                 relative_path=row.relative_path,
                 text=row.text,
                 chunk_index=row.chunk_index,
                 embedding=json.loads(row.embedding_json) if row.embedding_json else None,
                 embedding_model=row.embedding_model,
+                open_url=row.open_url,
             )
             for row in rows
         ]
+
+    def annotate_document_source(
+        self,
+        *,
+        document_id: str,
+        source_url: str | None,
+    ) -> None:
+        self._documents.update_document_source_url(document_id, source_url)
+
+    def annotate_document_source_by_path(
+        self,
+        *,
+        folder_name: str,
+        relative_path: str,
+        source_url: str | None,
+    ) -> bool:
+        folder_id = self._documents.get_folder_id(folder_name)
+        if folder_id is None:
+            return False
+
+        document_id = self._documents.get_document_id(folder_id, relative_path)
+        if document_id is None:
+            return False
+
+        self._documents.update_document_source_url(document_id, source_url)
+        return True
 
     def remove_document(self, document_id: str) -> FolderListResponse:
         row = self._documents.get_document_location(document_id)
@@ -301,7 +353,7 @@ class LibraryService:
                 continue
 
             active_relative_paths.append(file.relative_path)
-            document_id = self._upsert_document(
+            document_id, warning = self._upsert_document(
                 folder_id=folder_id,
                 folder_name=folder_name,
                 file=file,
@@ -317,6 +369,7 @@ class LibraryService:
                     document_id=document_id,
                     char_count=len(extracted_text),
                     chunk_count=len(chunks),
+                    warning=warning,
                 )
             )
 
@@ -337,7 +390,7 @@ class LibraryService:
         file: IngestFile,
         extracted_text: str,
         chunks: list[str],
-    ) -> str:
+    ) -> tuple[str, str | None]:
         existing_document_id = self._documents.get_document_id(folder_id, file.relative_path)
         document_id = existing_document_id or str(uuid4())
 
@@ -360,13 +413,14 @@ class LibraryService:
             extracted_text=extracted_text,
             char_count=len(extracted_text),
             chunk_count=len(chunks),
+            source_url=file.source_url,
         )
 
         chunk_records = self._documents.replace_document_chunks(document_id, chunks)
 
-        self._store_chunk_embeddings(chunk_records)
+        warning = self._store_chunk_embeddings(document_id=document_id, chunk_records=chunk_records)
 
-        return document_id
+        return document_id, warning
 
     def _delete_stale_documents(self, *, folder_id: str, active_relative_paths: list[str]) -> None:
         rows = self._documents.list_stored_folder_documents(folder_id)
@@ -385,6 +439,12 @@ class LibraryService:
         if extension == ".pdf":
             reader = PdfReader(BytesIO(file.data))
             text = "\n\n".join((page.extract_text() or "").strip() for page in reader.pages)
+        elif extension in {".html", ".htm"}:
+            html_text = file.data.decode("utf-8", errors="ignore")
+            _title, text = extract_readable_html(
+                html_text,
+                fallback_title=file.filename,
+            )
         elif extension == ".json":
             parsed = json.loads(file.data.decode("utf-8"))
             text = json.dumps(parsed, indent=2, ensure_ascii=True)
@@ -413,23 +473,67 @@ class LibraryService:
         target_path.write_bytes(data)
         return str(target_path)
 
-    def _store_chunk_embeddings(self, chunk_records: list[tuple[str, str]]) -> None:
+    def _store_chunk_embeddings(
+        self,
+        *,
+        document_id: str,
+        chunk_records: list[tuple[str, str]],
+    ) -> str | None:
         if not chunk_records:
-            return
+            self._documents.update_document_processing_state(
+                document_id,
+                processing_status="completed",
+                embedding_status="completed",
+                warning=None,
+            )
+            return None
 
         try:
             embeddings = self._ollama_client.embed_texts(
                 [chunk_text for _, chunk_text in chunk_records]
             )
         except OllamaServiceError:
-            return
+            warning = (
+                "Embeddings could not be generated for this document. "
+                "Semantic retrieval may be degraded until it is reprocessed."
+            )
+            self._documents.update_document_processing_state(
+                document_id,
+                processing_status="partial",
+                embedding_status="failed",
+                warning=warning,
+            )
+            return warning
 
+        stored_count = 0
         for (chunk_id, _), embedding in zip(chunk_records, embeddings, strict=False):
             self._documents.store_chunk_embedding(
                 chunk_id=chunk_id,
                 embedding_model=self._ollama_client.embedding_model,
                 embedding=embedding,
             )
+            stored_count += 1
+
+        if stored_count != len(chunk_records):
+            warning = (
+                "Only some chunk embeddings were stored for this document. "
+                "Semantic retrieval may be incomplete until it is reprocessed."
+            )
+            self._documents.update_document_processing_state(
+                document_id,
+                processing_status="partial",
+                embedding_status="failed",
+                warning=warning,
+            )
+            return warning
+
+        self._documents.update_document_processing_state(
+            document_id,
+            processing_status="completed",
+            embedding_status="completed",
+            warning=None,
+        )
+        return None
 
     def _delete_document_record(self, *, document_id: str, storage_path: str) -> None:
         self._documents.delete_document_tree(document_id)

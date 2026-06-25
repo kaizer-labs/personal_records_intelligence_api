@@ -27,6 +27,20 @@ class OllamaChatDelta:
     done: bool = False
 
 
+@dataclass(frozen=True)
+class OllamaReadiness:
+    status: str
+    base_url: str
+    chat_model: str
+    available_chat_models: list[str]
+    embedding_model: str
+    chat_num_ctx: int
+    reachable: bool
+    chat_model_available: bool
+    embedding_model_available: bool
+    error: str | None = None
+
+
 class OllamaClient:
     def __init__(self, settings: Settings) -> None:
         self._base_url = settings.ollama_base_url.rstrip("/")
@@ -34,9 +48,9 @@ class OllamaClient:
         self._embedding_model = settings.ollama_embedding_model
         self._chat_num_ctx = settings.ollama_chat_num_ctx
         self._chat_num_predict = settings.ollama_chat_num_predict
-        self._embedding_model_available_cache: bool | None = None
-        self._embedding_model_checked_at = 0.0
-        self._embedding_model_cache_ttl_seconds = 30.0
+        self._readiness_cache: OllamaReadiness | None = None
+        self._readiness_checked_at = 0.0
+        self._readiness_cache_ttl_seconds = 30.0
 
     @property
     def chat_model(self) -> str:
@@ -46,8 +60,23 @@ class OllamaClient:
     def embedding_model(self) -> str:
         return self._embedding_model
 
-    def chat(self, *, system_prompt: str, user_prompt: str) -> OllamaChatResult:
-        payload = self._build_chat_payload(system_prompt=system_prompt, user_prompt=user_prompt)
+    def resolve_chat_model(self, model: str | None = None) -> str:
+        resolved = (model or "").strip()
+        return resolved or self._chat_model
+
+    def chat(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        model: str | None = None,
+    ) -> OllamaChatResult:
+        payload = self._build_chat_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+        )
+        requested_model = self.resolve_chat_model(model)
 
         try:
             with httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
@@ -63,16 +92,22 @@ class OllamaClient:
         if not content:
             raise OllamaServiceError("Ollama returned an empty response.")
 
-        return OllamaChatResult(content=content, model=str(data.get("model", self._chat_model)))
+        return OllamaChatResult(content=content, model=str(data.get("model", requested_model)))
 
     def chat_stream(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+        model: str | None = None,
     ) -> Iterator[OllamaChatDelta]:
-        payload = self._build_chat_payload(system_prompt=system_prompt, user_prompt=user_prompt)
+        payload = self._build_chat_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+        )
         payload["stream"] = True
+        requested_model = self.resolve_chat_model(model)
 
         try:
             with httpx.Client(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
@@ -92,7 +127,7 @@ class OllamaClient:
                         message = data.get("message", {})
                         yield OllamaChatDelta(
                             content=str(message.get("content", "")),
-                            model=str(data.get("model", self._chat_model)),
+                            model=str(data.get("model", requested_model)),
                             done=bool(data.get("done", False)),
                         )
         except httpx.HTTPError as error:
@@ -103,9 +138,11 @@ class OllamaClient:
         *,
         system_prompt: str,
         user_prompt: str,
+        model: str | None = None,
     ) -> dict[str, object]:
+        resolved_model = self.resolve_chat_model(model)
         payload = {
-            "model": self._chat_model,
+            "model": resolved_model,
             "stream": False,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -119,31 +156,107 @@ class OllamaClient:
             payload["options"]["num_predict"] = self._chat_num_predict
         return payload
 
-    def embedding_model_available(self) -> bool:
+    def readiness(self, *, force_refresh: bool = False) -> OllamaReadiness:
         if (
-            self._embedding_model_available_cache is not None
-            and (monotonic() - self._embedding_model_checked_at)
-            < self._embedding_model_cache_ttl_seconds
+            not force_refresh
+            and self._readiness_cache is not None
+            and (monotonic() - self._readiness_checked_at) < self._readiness_cache_ttl_seconds
         ):
-            return self._embedding_model_available_cache
+            return self._readiness_cache
 
         try:
             with httpx.Client(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
                 response = client.get(f"{self._base_url}/api/tags")
                 response.raise_for_status()
         except httpx.HTTPError:
-            self._embedding_model_available_cache = False
-            self._embedding_model_checked_at = monotonic()
-            return False
+            readiness = OllamaReadiness(
+                status="degraded",
+                base_url=self._base_url,
+                chat_model=self._chat_model,
+                available_chat_models=[],
+                embedding_model=self._embedding_model,
+                chat_num_ctx=self._chat_num_ctx,
+                reachable=False,
+                chat_model_available=False,
+                embedding_model_available=False,
+                error="Unable to reach Ollama.",
+            )
+            self._readiness_cache = readiness
+            self._readiness_checked_at = monotonic()
+            return readiness
 
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            readiness = OllamaReadiness(
+                status="degraded",
+                base_url=self._base_url,
+                chat_model=self._chat_model,
+                available_chat_models=[],
+                embedding_model=self._embedding_model,
+                chat_num_ctx=self._chat_num_ctx,
+                reachable=True,
+                chat_model_available=False,
+                embedding_model_available=False,
+                error="Ollama returned an unreadable model list.",
+            )
+            self._readiness_cache = readiness
+            self._readiness_checked_at = monotonic()
+            return readiness
+
         models = data.get("models", [])
-        available = any(
-            str(model.get("name", "")) == self._embedding_model for model in models
+        model_names = {str(model.get("name", "")) for model in models}
+        available_chat_models = sorted(name for name in model_names if name)
+        chat_model_available = self._model_name_available(self._chat_model, model_names)
+        embedding_model_available = self._model_name_available(
+            self._embedding_model,
+            model_names,
         )
-        self._embedding_model_available_cache = available
-        self._embedding_model_checked_at = monotonic()
-        return available
+
+        missing_reasons: list[str] = []
+        if not chat_model_available:
+            missing_reasons.append(f'Chat model "{self._chat_model}" is not available.')
+        if not embedding_model_available:
+            missing_reasons.append(
+                f'Embedding model "{self._embedding_model}" is not available.'
+            )
+
+        readiness = OllamaReadiness(
+            status="ok" if chat_model_available and embedding_model_available else "degraded",
+            base_url=self._base_url,
+            chat_model=self._chat_model,
+            available_chat_models=available_chat_models,
+            embedding_model=self._embedding_model,
+            chat_num_ctx=self._chat_num_ctx,
+            reachable=True,
+            chat_model_available=chat_model_available,
+            embedding_model_available=embedding_model_available,
+            error=" ".join(missing_reasons) or None,
+        )
+        self._readiness_cache = readiness
+        self._readiness_checked_at = monotonic()
+        return readiness
+
+    def _model_name_available(
+        self,
+        configured_model: str,
+        available_models: set[str],
+    ) -> bool:
+        if configured_model in available_models:
+            return True
+
+        configured_without_latest = self._strip_latest_tag(configured_model)
+        for available_model in available_models:
+            if self._strip_latest_tag(available_model) == configured_without_latest:
+                return True
+
+        return False
+
+    def _strip_latest_tag(self, model_name: str) -> str:
+        return model_name[:-7] if model_name.endswith(":latest") else model_name
+
+    def embedding_model_available(self) -> bool:
+        return self.readiness().embedding_model_available
 
     def embed_text(self, text: str) -> list[float]:
         if not self.embedding_model_available():

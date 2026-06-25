@@ -112,8 +112,30 @@ def test_chat_success_and_payload(monkeypatch) -> None:
     assert result.model == "chat-model-v2"
     assert record["posts"][0][0] == "http://ollama.test/api/chat"
     payload = record["posts"][0][1]
+    assert payload["model"] == "chat-model"
     assert payload["options"]["num_ctx"] == 4096
     assert payload["options"]["num_predict"] == 256
+
+
+def test_chat_accepts_model_override(monkeypatch) -> None:
+    record: dict[str, object] = {}
+    monkeypatch.setattr(
+        ollama_module.httpx,
+        "Client",
+        lambda timeout: FakeClient(
+            post_response=FakeResponse(
+                payload={"message": {"content": "Answer text"}, "model": "ministral-3:8b"}
+            ),
+            record=record,
+        ),
+    )
+
+    client = OllamaClient(build_settings())
+    result = client.chat(system_prompt="System", user_prompt="User", model="ministral-3:8b")
+
+    assert result.model == "ministral-3:8b"
+    payload = record["posts"][0][1]
+    assert payload["model"] == "ministral-3:8b"
 
 
 @pytest.mark.parametrize(
@@ -210,6 +232,32 @@ def test_embedding_model_available_uses_cache_and_handles_failure(monkeypatch) -
         ),
     )
     assert client.embedding_model_available() is False
+
+
+def test_readiness_accepts_latest_model_alias(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ollama_module.httpx,
+        "Client",
+        lambda timeout: FakeClient(
+            get_response=FakeResponse(
+                payload={
+                    "models": [
+                        {"name": "chat-model:latest"},
+                        {"name": "embed-model:latest"},
+                    ]
+                }
+            ),
+        ),
+    )
+
+    client = OllamaClient(build_settings())
+    readiness = client.readiness(force_refresh=True)
+
+    assert readiness.status == "ok"
+    assert readiness.chat_model_available is True
+    assert readiness.embedding_model_available is True
+    assert readiness.available_chat_models == ["chat-model:latest", "embed-model:latest"]
+    assert readiness.error is None
 
 
 def test_embed_text_and_embed_texts(monkeypatch) -> None:

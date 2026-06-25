@@ -86,3 +86,4 @@ If the code is hard to test, treat that as a design signal:
 Reusable workflow reference:
 
 - `ai/skills/test-first-development.md`
+- `docs/finding-resolution-example.md`

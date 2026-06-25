@@ -30,6 +30,7 @@ class MessageRecord:
     content: str
     meta: str | None
     sources_json: str
+    warnings_json: str
     created_at: object
 
 
@@ -142,6 +143,7 @@ class ConversationRepository:
                 content,
                 meta,
                 sources_json,
+                warnings_json,
                 created_at
             FROM chat_messages
             WHERE conversation_id = ?
@@ -157,7 +159,8 @@ class ConversationRepository:
                 content=str(row[2]),
                 meta=str(row[3]) if row[3] else None,
                 sources_json=str(row[4] or "[]"),
-                created_at=row[5],
+                warnings_json=str(row[5] or "[]"),
+                created_at=row[6],
             )
             for row in rows
         ]
@@ -232,6 +235,7 @@ class ConversationRepository:
         content: str,
         meta: str | None,
         sources_json: str,
+        warnings_json: str,
     ) -> None:
         next_sort_index_row = self._database.fetchone(
             """
@@ -252,9 +256,10 @@ class ConversationRepository:
                 content,
                 meta,
                 sources_json,
+                warnings_json,
                 sort_index
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 str(uuid4()),
@@ -263,6 +268,7 @@ class ConversationRepository:
                 content,
                 meta,
                 sources_json,
+                warnings_json,
                 next_sort_index,
             ],
         )

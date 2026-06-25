@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
+from html import unescape
+from html.parser import HTMLParser
 import math
 import re
 
@@ -533,6 +536,239 @@ def normalize_text(raw_text: str) -> str:
     return "\n\n".join(paragraph for paragraph in paragraphs if paragraph)
 
 
+@dataclass(frozen=True)
+class _ReadableHTMLCandidate:
+    tag: str
+    attrs_blob: str
+    discouraged: bool
+    text: str
+
+
+class _ReadableHTMLParser(HTMLParser):
+    _IGNORED_TAGS = {"script", "style", "noscript", "svg", "canvas", "iframe"}
+    _DISCOURAGED_TAGS = {
+        "nav",
+        "header",
+        "footer",
+        "aside",
+        "form",
+        "button",
+        "select",
+        "option",
+    }
+    _CONTENT_TAGS = {"article", "main", "section", "div", "p", "li", "blockquote", "pre", "td"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: list[str] = []
+        self.all_parts: list[str] = []
+        self.body_parts: list[str] = []
+        self._title_depth = 0
+        self._stack: list[dict[str, object]] = []
+        self._open_candidate_indexes: list[int] = []
+        self._candidates: list[dict[str, object]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        normalized_tag = tag.lower()
+        attr_map = {
+            key.lower(): (value or "")
+            for key, value in attrs
+        }
+        parent_ignored = any(bool(frame["ignored"]) for frame in self._stack)
+        parent_discouraged = any(bool(frame["discouraged"]) for frame in self._stack)
+        attrs_blob = " ".join(
+            value
+            for key, value in attr_map.items()
+            if key in {"id", "class", "role", "aria-label"}
+        )
+        ignored = parent_ignored or normalized_tag in self._IGNORED_TAGS
+        discouraged = (
+            parent_discouraged
+            or normalized_tag in self._DISCOURAGED_TAGS
+            or self._looks_discouraged(attrs_blob)
+        )
+        candidate_indexes: list[int] = []
+
+        if normalized_tag == "title" and not ignored:
+            self._title_depth += 1
+
+        if not ignored and normalized_tag in self._CONTENT_TAGS:
+            candidate_indexes.append(len(self._candidates))
+            self._candidates.append(
+                {
+                    "tag": normalized_tag,
+                    "attrs_blob": attrs_blob,
+                    "discouraged": discouraged,
+                    "parts": [],
+                }
+            )
+            self._open_candidate_indexes.append(candidate_indexes[0])
+
+        self._stack.append(
+            {
+                "tag": normalized_tag,
+                "ignored": ignored,
+                "discouraged": discouraged,
+                "candidate_indexes": candidate_indexes,
+            }
+        )
+
+    def handle_endtag(self, tag: str) -> None:
+        normalized_tag = tag.lower()
+        if normalized_tag == "title" and self._title_depth > 0:
+            self._title_depth -= 1
+
+        if not self._stack:
+            return
+
+        frame = self._stack.pop()
+        for candidate_index in frame["candidate_indexes"]:
+            for position in range(len(self._open_candidate_indexes) - 1, -1, -1):
+                if self._open_candidate_indexes[position] == candidate_index:
+                    del self._open_candidate_indexes[position]
+                    break
+
+    def handle_data(self, data: str) -> None:
+        text = unescape(data)
+        if not text or not text.strip():
+            return
+
+        if self._title_depth > 0:
+            self.title_parts.append(text)
+
+        if any(bool(frame["ignored"]) for frame in self._stack):
+            return
+
+        self.all_parts.append(text)
+
+        if not any(bool(frame["discouraged"]) for frame in self._stack):
+            self.body_parts.append(text)
+
+        for candidate_index in self._open_candidate_indexes:
+            self._candidates[candidate_index]["parts"].append(text)
+
+    def title(self) -> str | None:
+        normalized = normalize_text(" ".join(self.title_parts))
+        return normalized or None
+
+    def best_text(self) -> str:
+        body_text = normalize_text(" ".join(self.body_parts))
+        all_text = normalize_text(" ".join(self.all_parts))
+        fallback_text = body_text or all_text
+
+        best_candidate_text = ""
+        best_score = float("-inf")
+        for candidate in self._candidates:
+            text = normalize_text(" ".join(candidate["parts"]))
+            if not text:
+                continue
+            score = _score_readable_candidate(
+                _ReadableHTMLCandidate(
+                    tag=str(candidate["tag"]),
+                    attrs_blob=str(candidate["attrs_blob"]),
+                    discouraged=bool(candidate["discouraged"]),
+                    text=text,
+                )
+            )
+            if score > best_score:
+                best_score = score
+                best_candidate_text = text
+
+        if best_candidate_text and best_score >= 180:
+            return best_candidate_text
+        return fallback_text
+
+    def _looks_discouraged(self, attrs_blob: str) -> bool:
+        lowered = attrs_blob.lower()
+        return any(
+            term in lowered
+            for term in (
+                "nav",
+                "menu",
+                "footer",
+                "header",
+                "sidebar",
+                "comment",
+                "breadcrumb",
+                "toolbar",
+                "login",
+                "signin",
+                "signup",
+                "account",
+            )
+        )
+
+
+def _score_readable_candidate(candidate: _ReadableHTMLCandidate) -> float:
+    lower_text = candidate.text.lower()
+    lower_attrs = candidate.attrs_blob.lower()
+    score = float(len(candidate.text))
+
+    if candidate.tag in {"article", "main"}:
+        score += 700.0
+    elif candidate.tag == "section":
+        score += 260.0
+    elif candidate.tag == "div":
+        score += 80.0
+
+    if any(
+        term in lower_attrs
+        for term in (
+            "article",
+            "content",
+            "main",
+            "post",
+            "entry",
+            "body",
+            "markdown",
+            "docs",
+            "documentation",
+            "guide",
+        )
+    ):
+        score += 340.0
+
+    if candidate.discouraged:
+        score -= 850.0
+
+    punctuation_count = len(re.findall(r"[.!?]", candidate.text))
+    score += min(420.0, punctuation_count * 32.0)
+
+    if len(tokenize(candidate.text)) < 25:
+        score -= 320.0
+    if len(candidate.text) < 160:
+        score -= 260.0
+
+    score -= boilerplate_penalty(candidate.text) * 120.0
+
+    if any(
+        phrase in lower_text
+        for phrase in (
+            "menu toggle",
+            "sign in",
+            "create account",
+            "forgot password",
+            "privacy policy",
+        )
+    ):
+        score -= 260.0
+
+    return score
+
+
+def extract_readable_html(
+    html_text: str,
+    *,
+    fallback_title: str | None = None,
+) -> tuple[str | None, str]:
+    parser = _ReadableHTMLParser()
+    parser.feed(html_text)
+    parser.close()
+    extracted_title = parser.title() or fallback_title
+    extracted_text = parser.best_text()
+    return extracted_title, extracted_text
+
+
 def chunk_text(text: str, max_chars: int = 900) -> list[str]:
     paragraphs = [paragraph.strip() for paragraph in text.split("\n\n") if paragraph.strip()]
     if not paragraphs:
@@ -540,6 +776,7 @@ def chunk_text(text: str, max_chars: int = 900) -> list[str]:
 
     chunks: list[str] = []
     current = ""
+    overlap_chars = min(120, max_chars // 6) if max_chars >= 80 else 0
 
     for paragraph in paragraphs:
         candidate = paragraph if not current else f"{current}\n\n{paragraph}"
@@ -554,11 +791,13 @@ def chunk_text(text: str, max_chars: int = 900) -> list[str]:
             current = paragraph
             continue
 
-        start = 0
-        while start < len(paragraph):
-            end = min(len(paragraph), start + max_chars)
-            chunks.append(paragraph[start:end].strip())
-            start = end
+        chunks.extend(
+            _split_long_paragraph(
+                paragraph=paragraph,
+                max_chars=max_chars,
+                overlap_chars=overlap_chars,
+            )
+        )
 
         current = ""
 
@@ -566,6 +805,95 @@ def chunk_text(text: str, max_chars: int = 900) -> list[str]:
         chunks.append(current)
 
     return chunks
+
+
+def _split_long_paragraph(
+    *,
+    paragraph: str,
+    max_chars: int,
+    overlap_chars: int,
+) -> list[str]:
+    sentences = [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", paragraph)
+        if sentence.strip()
+    ]
+
+    if len(sentences) <= 1:
+        return _split_fixed_width(paragraph, max_chars=max_chars, overlap_chars=overlap_chars)
+
+    chunks: list[str] = []
+    current = ""
+
+    for sentence in sentences:
+        candidate = sentence if not current else f"{current} {sentence}"
+        if len(candidate) <= max_chars:
+            current = candidate
+            continue
+
+        if current:
+            chunks.append(current)
+
+        overlap_prefix = _tail_overlap(current, overlap_chars)
+        candidate_with_overlap = (
+            sentence
+            if not overlap_prefix
+            else f"{overlap_prefix} {sentence}".strip()
+        )
+
+        if len(candidate_with_overlap) <= max_chars:
+            current = candidate_with_overlap
+            continue
+
+        if len(sentence) <= max_chars:
+            current = sentence
+            continue
+
+        chunks.extend(
+            _split_fixed_width(sentence, max_chars=max_chars, overlap_chars=overlap_chars)
+        )
+        current = ""
+
+    if current:
+        chunks.append(current)
+
+    return chunks
+
+
+def _split_fixed_width(
+    text: str,
+    *,
+    max_chars: int,
+    overlap_chars: int,
+) -> list[str]:
+    chunks: list[str] = []
+    start = 0
+    step = max_chars - overlap_chars if overlap_chars and overlap_chars < max_chars else max_chars
+
+    while start < len(text):
+        end = min(len(text), start + max_chars)
+        segment = text[start:end].strip()
+        if segment:
+            chunks.append(segment)
+        if end >= len(text):
+            break
+        start += step
+
+    return chunks
+
+
+def _tail_overlap(text: str, overlap_chars: int) -> str:
+    if overlap_chars <= 0:
+        return ""
+
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= overlap_chars:
+        return collapsed
+
+    overlap = collapsed[-overlap_chars:]
+    if " " in overlap:
+        overlap = overlap.split(" ", 1)[1]
+    return overlap.strip()
 
 
 def tokenize(text: str) -> list[str]:

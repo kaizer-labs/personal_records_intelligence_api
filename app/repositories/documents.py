@@ -24,6 +24,10 @@ class DocumentSummaryRecord:
     media_type: str
     char_count: int
     chunk_count: int
+    processing_status: str
+    embedding_status: str
+    warning: str | None
+    open_url: str | None
     updated_at: object
 
 
@@ -32,12 +36,14 @@ class ChunkSearchRecord:
     chunk_id: str
     document_id: str
     folder_name: str
+    folder_origin: str
     document_name: str
     relative_path: str
     text: str
     chunk_index: int
     embedding_json: str | None
     embedding_model: str | None
+    open_url: str | None
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,10 @@ class DocumentRepository:
                 documents.media_type,
                 documents.char_count,
                 documents.chunk_count,
+                COALESCE(documents.processing_status, 'completed'),
+                COALESCE(documents.embedding_status, 'completed'),
+                documents.last_warning,
+                documents.source_url,
                 documents.updated_at
             FROM documents
             INNER JOIN folders ON folders.id = documents.folder_id
@@ -122,7 +132,11 @@ class DocumentRepository:
                 media_type=str(row[4]),
                 char_count=int(row[5]),
                 chunk_count=int(row[6]),
-                updated_at=row[7],
+                processing_status=str(row[7]),
+                embedding_status=str(row[8]),
+                warning=str(row[9]) if row[9] else None,
+                open_url=str(row[10]) if row[10] else None,
+                updated_at=row[11],
             )
             for row in rows
         ]
@@ -144,12 +158,14 @@ class DocumentRepository:
                     chunks.id,
                     documents.id,
                     folders.name,
+                    folders.origin,
                     documents.filename,
                     documents.relative_path,
                     chunks.text,
                     chunks.chunk_index,
                     chunk_embeddings.embedding_json,
-                    chunk_embeddings.embedding_model
+                    chunk_embeddings.embedding_model,
+                    documents.source_url
                 FROM chunks
                 INNER JOIN documents ON documents.id = chunks.document_id
                 INNER JOIN folders ON folders.id = documents.folder_id
@@ -168,12 +184,14 @@ class DocumentRepository:
                     chunks.id,
                     documents.id,
                     folders.name,
+                    folders.origin,
                     documents.filename,
                     documents.relative_path,
                     chunks.text,
                     chunks.chunk_index,
                     chunk_embeddings.embedding_json,
-                    chunk_embeddings.embedding_model
+                    chunk_embeddings.embedding_model,
+                    documents.source_url
                 FROM chunks
                 INNER JOIN documents ON documents.id = chunks.document_id
                 INNER JOIN folders ON folders.id = documents.folder_id
@@ -190,12 +208,14 @@ class DocumentRepository:
                 chunk_id=str(row[0]),
                 document_id=str(row[1]),
                 folder_name=str(row[2]),
-                document_name=str(row[3]),
-                relative_path=str(row[4]),
-                text=str(row[5]),
-                chunk_index=int(row[6]),
-                embedding_json=str(row[7]) if row[7] else None,
-                embedding_model=str(row[8]) if row[8] else None,
+                folder_origin=str(row[3]),
+                document_name=str(row[4]),
+                relative_path=str(row[5]),
+                text=str(row[6]),
+                chunk_index=int(row[7]),
+                embedding_json=str(row[8]) if row[8] else None,
+                embedding_model=str(row[9]) if row[9] else None,
+                open_url=str(row[10]) if row[10] else None,
             )
             for row in rows
         ]
@@ -332,6 +352,7 @@ class DocumentRepository:
         extracted_text: str,
         char_count: int,
         chunk_count: int,
+        source_url: str | None = None,
     ) -> str:
         existing = self._database.fetchone(
             """
@@ -356,6 +377,10 @@ class DocumentRepository:
                     extracted_text = ?,
                     char_count = ?,
                     chunk_count = ?,
+                    source_url = ?,
+                    processing_status = 'completed',
+                    embedding_status = 'completed',
+                    last_warning = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
                 """,
@@ -368,6 +393,7 @@ class DocumentRepository:
                     extracted_text,
                     char_count,
                     chunk_count,
+                    source_url,
                     document_id,
                 ],
             )
@@ -384,9 +410,13 @@ class DocumentRepository:
                     sha256,
                     extracted_text,
                     char_count,
-                    chunk_count
+                    chunk_count,
+                    source_url,
+                    processing_status,
+                    embedding_status,
+                    last_warning
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'completed', NULL)
                 """,
                 [
                     document_id,
@@ -399,10 +429,44 @@ class DocumentRepository:
                     extracted_text,
                     char_count,
                     chunk_count,
+                    source_url,
                 ],
             )
 
         return document_id
+
+    def update_document_source_url(self, document_id: str, source_url: str | None) -> None:
+        self._database.execute(
+            """
+            UPDATE documents
+            SET
+                source_url = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            [source_url, document_id],
+        )
+
+    def update_document_processing_state(
+        self,
+        document_id: str,
+        *,
+        processing_status: str,
+        embedding_status: str,
+        warning: str | None,
+    ) -> None:
+        self._database.execute(
+            """
+            UPDATE documents
+            SET
+                processing_status = ?,
+                embedding_status = ?,
+                last_warning = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            [processing_status, embedding_status, warning, document_id],
+        )
 
     def replace_document_chunks(
         self,

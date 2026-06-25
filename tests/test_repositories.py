@@ -23,6 +23,7 @@ def test_document_repository_round_trip(database: DatabaseManager) -> None:
         extracted_text="First version",
         char_count=13,
         chunk_count=1,
+        source_url="https://example.com/statement",
     )
     same_document_id = repository.upsert_document(
         folder_id=folder_id,
@@ -34,6 +35,7 @@ def test_document_repository_round_trip(database: DatabaseManager) -> None:
         extracted_text="Updated version",
         char_count=15,
         chunk_count=2,
+        source_url="https://example.com/statement-v2",
     )
 
     assert same_document_id == first_document_id
@@ -59,6 +61,7 @@ def test_document_repository_round_trip(database: DatabaseManager) -> None:
     assert len(documents) == 1
     assert documents[0].relative_path == "statement.txt"
     assert documents[0].chunk_count == 2
+    assert documents[0].open_url == "https://example.com/statement-v2"
 
     location = repository.get_document_location(first_document_id)
     assert location is not None
@@ -78,6 +81,7 @@ def test_document_repository_round_trip(database: DatabaseManager) -> None:
     assert len(search_all) == 2
     assert json.loads(search_all[0].embedding_json or "[]") == [0.1, 0.2, 0.3]
     assert search_all[1].embedding_json is None
+    assert search_all[0].open_url == "https://example.com/statement-v2"
 
     search_filtered = repository.search_chunks(
         embedding_model="embed-model",
@@ -114,6 +118,7 @@ def test_conversation_repository_round_trip(database: DatabaseManager) -> None:
         content="What renewals are coming up?",
         meta="Searching 1 folder",
         sources_json="[]",
+        warnings_json="[]",
     )
     repository.append_message(
         conversation_id=conversation.conversation_id,
@@ -121,6 +126,7 @@ def test_conversation_repository_round_trip(database: DatabaseManager) -> None:
         content="The gym renews on January 15.",
         meta="qwen • 1 source",
         sources_json='[{"document_id":"doc-1","folder_name":"Finance","document_name":"gym.pdf","relative_path":"gym.pdf","excerpt":"Renewal date January 15.","score":4.5}]',
+        warnings_json='["Semantic ranking is temporarily unavailable; results are using lexical matching only."]',
     )
 
     listed = repository.list_conversations()
@@ -151,4 +157,3 @@ def test_conversation_repository_round_trip(database: DatabaseManager) -> None:
     repository.delete_conversation(conversation.conversation_id)
     assert repository.get_conversation(conversation.conversation_id) is None
     assert repository.list_messages(conversation.conversation_id) == []
-

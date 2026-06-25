@@ -42,3 +42,7 @@ Update docs when you change:
 - startup commands or Docker behavior
 - folder structure conventions
 - architecture assumptions
+
+Worked example:
+
+- `docs/finding-resolution-example.md` shows how to take a review finding, define test scenarios, implement the smallest fix, and verify the result.

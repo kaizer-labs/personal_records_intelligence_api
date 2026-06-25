@@ -24,8 +24,14 @@ from app.schemas.library import (
     FolderSyncResponse,
     ProcessedFileResult,
 )
+from app.schemas.bookmarks import (
+    BookmarkImportRunResponse,
+    BookmarkImportPreviewResponse,
+    BookmarkPreviewFolder,
+    BookmarkPreviewItem,
+)
 from app.services.library import IngestFile, StoredDocumentFile
-from app.services.ollama import OllamaServiceError
+from app.services.ollama import OllamaReadiness, OllamaServiceError
 
 
 class FakeDatabase:
@@ -36,6 +42,25 @@ class FakeDatabase:
             version="test-version",
             path="/tmp/test.duckdb",
             table_count=7,
+        )
+
+
+class FakeOllamaClient:
+    def __init__(self, *, status: str = "ok") -> None:
+        self._status = status
+
+    def readiness(self) -> OllamaReadiness:
+        return OllamaReadiness(
+            status=self._status,
+            base_url="http://127.0.0.1:11434",
+            chat_model="chat-model",
+            available_chat_models=["chat-model", "ministral-3:8b"],
+            embedding_model="embed-model",
+            chat_num_ctx=4096,
+            reachable=self._status == "ok",
+            chat_model_available=self._status == "ok",
+            embedding_model_available=self._status == "ok",
+            error=None if self._status == "ok" else "Unable to reach Ollama.",
         )
 
 
@@ -126,6 +151,8 @@ class FakeLibraryService:
 class FakeChatService:
     def __init__(self) -> None:
         self.deleted_conversations: list[str] = []
+        self.answer_calls: list[tuple[str, list[str], str | None, str | None]] = []
+        self.stream_calls: list[tuple[str, list[str], str | None, str | None]] = []
 
     def list_conversations(self) -> ChatConversationListResponse:
         return ChatConversationListResponse(
@@ -176,7 +203,9 @@ class FakeChatService:
         question: str,
         folder_names: list[str],
         conversation_id: str | None = None,
+        model: str | None = None,
     ) -> ChatResponse:
+        self.answer_calls.append((question, folder_names, conversation_id, model))
         if question == "fail":
             raise OllamaServiceError("Ollama unavailable")
         return ChatResponse(
@@ -194,19 +223,215 @@ class FakeChatService:
         question: str,
         folder_names: list[str],
         conversation_id: str | None = None,
+        model: str | None = None,
     ):
-        del conversation_id
-        del folder_names
+        self.stream_calls.append((question, folder_names, conversation_id, model))
         yield '{"type":"start","conversation_id":"conv-1"}\n'
         yield f'{{"type":"delta","delta":"{question}"}}\n'
         yield '{"type":"final","answer":"done"}\n'
 
 
-def build_test_app(file_path: Path) -> FastAPI:
+class FakeBookmarkService:
+    def __init__(self) -> None:
+        self.created_runs: list[tuple[str | None, list[list[str]]]] = []
+        self.executed_batches: list[int] = []
+        self.run = BookmarkImportRunResponse(
+            import_run_id="import-run-1",
+            source_filename="bookmarks.html",
+            total_bookmark_count=3,
+            selected_folder_paths=[["Bookmarks Bar", "System Design References"]],
+            status="queued",
+            warning_count=0,
+            queued_count=2,
+            indexed_count=0,
+            failed_count=0,
+            items=[
+                {
+                    "import_item_id": "item-1",
+                    "source_id": "source-1",
+                    "title": "Coinbase System Design Interview: The Complete Guide",
+                    "original_url": "https://www.systemdesignhandbook.com/guides/coinbase-system-design-interview/",
+                    "normalized_url": "https://www.systemdesignhandbook.com/guides/coinbase-system-design-interview/",
+                    "folder_path": ["Bookmarks Bar", "System Design References"],
+                    "status": "queued",
+                    "warning": None,
+                    "final_url": None,
+                    "content_type": None,
+                    "snapshot_id": None,
+                },
+                {
+                    "import_item_id": "item-2",
+                    "source_id": "source-2",
+                    "title": "Caching for System Design Interviews | Hello Interview System Design in a Hurry",
+                    "original_url": "https://www.hellointerview.com/learn/system-design/core-concepts/caching",
+                    "normalized_url": "https://www.hellointerview.com/learn/system-design/core-concepts/caching",
+                    "folder_path": ["Bookmarks Bar", "System Design References"],
+                    "status": "queued",
+                    "warning": None,
+                    "final_url": None,
+                    "content_type": None,
+                    "snapshot_id": None,
+                },
+            ],
+        )
+
+    def preview_import(
+        self,
+        *,
+        html_bytes: bytes,
+        source_filename: str | None,
+        max_bookmarks: int,
+    ) -> BookmarkImportPreviewResponse:
+        del html_bytes
+        return BookmarkImportPreviewResponse(
+            source_filename=source_filename,
+            total_bookmark_count=3,
+            preview_count=min(max_bookmarks, 2),
+            truncated=max_bookmarks < 3,
+            folders=[
+                BookmarkPreviewFolder(
+                    name="Bookmarks Bar",
+                    path=["Bookmarks Bar"],
+                    depth=1,
+                    bookmark_count=2,
+                ),
+                BookmarkPreviewFolder(
+                    name="System Design References",
+                    path=["Bookmarks Bar", "System Design References"],
+                    depth=2,
+                    bookmark_count=2,
+                ),
+            ],
+            bookmarks=[
+                BookmarkPreviewItem(
+                    title="Coinbase System Design Interview: The Complete Guide",
+                    url="https://www.systemdesignhandbook.com/guides/coinbase-system-design-interview/",
+                    folder_path=["Bookmarks Bar", "System Design References"],
+                    add_date="1770401738",
+                ),
+                BookmarkPreviewItem(
+                    title="Caching for System Design Interviews | Hello Interview System Design in a Hurry",
+                    url="https://www.hellointerview.com/learn/system-design/core-concepts/caching",
+                    folder_path=["Bookmarks Bar", "System Design References"],
+                    add_date="1770402018",
+                ),
+            ][:max_bookmarks],
+        )
+
+    def create_import_run(
+        self,
+        *,
+        html_bytes: bytes,
+        source_filename: str | None,
+        selected_folder_paths: list[list[str]],
+    ) -> BookmarkImportRunResponse:
+        del html_bytes
+        self.created_runs.append((source_filename, selected_folder_paths))
+        self.run = BookmarkImportRunResponse(
+            import_run_id=self.run.import_run_id,
+            source_filename=source_filename,
+            total_bookmark_count=3,
+            selected_folder_paths=selected_folder_paths,
+            status="queued",
+            warning_count=0,
+            queued_count=2,
+            indexed_count=0,
+            failed_count=0,
+            items=[
+                {
+                    "import_item_id": "item-1",
+                    "source_id": "source-1",
+                    "title": "Coinbase System Design Interview: The Complete Guide",
+                    "original_url": "https://www.systemdesignhandbook.com/guides/coinbase-system-design-interview/",
+                    "normalized_url": "https://www.systemdesignhandbook.com/guides/coinbase-system-design-interview/",
+                    "folder_path": ["Bookmarks Bar", "System Design References"],
+                    "status": "queued",
+                    "warning": None,
+                    "final_url": None,
+                    "content_type": None,
+                    "snapshot_id": None,
+                },
+                {
+                    "import_item_id": "item-2",
+                    "source_id": "source-2",
+                    "title": "Caching for System Design Interviews | Hello Interview System Design in a Hurry",
+                    "original_url": "https://www.hellointerview.com/learn/system-design/core-concepts/caching",
+                    "normalized_url": "https://www.hellointerview.com/learn/system-design/core-concepts/caching",
+                    "folder_path": ["Bookmarks Bar", "System Design References"],
+                    "status": "queued",
+                    "warning": None,
+                    "final_url": None,
+                    "content_type": None,
+                    "snapshot_id": None,
+                },
+            ],
+        )
+        return self.run
+
+    def get_import_run(self, import_run_id: str) -> BookmarkImportRunResponse | None:
+        if import_run_id == "missing":
+            return None
+        return self.run.model_copy(
+            update={"import_run_id": import_run_id},
+        )
+
+    def execute_import_run(
+        self,
+        import_run_id: str,
+        *,
+        batch_size: int = 25,
+    ) -> BookmarkImportRunResponse | None:
+        if import_run_id == "missing":
+            return None
+        self.executed_batches.append(batch_size)
+        self.run = self.run.model_copy(
+            update={
+                "import_run_id": import_run_id,
+                "status": "completed",
+                "queued_count": 0,
+                "indexed_count": len(self.run.items),
+                "failed_count": 0,
+                "items": [
+                    item.model_copy(
+                        update={
+                            "status": "indexed",
+                            "final_url": item.original_url,
+                            "content_type": "text/html",
+                            "snapshot_id": f"snapshot-{index + 1}",
+                        }
+                    )
+                    for index, item in enumerate(self.run.items)
+                ],
+            }
+        )
+        return self.run
+
+
+class RejectingBookmarkService:
+    def preview_import(
+        self,
+        *,
+        html_bytes: bytes,
+        source_filename: str | None,
+        max_bookmarks: int,
+    ) -> BookmarkImportPreviewResponse:
+        del html_bytes
+        del source_filename
+        del max_bookmarks
+        raise ValueError("No bookmarks were found in the uploaded bookmark HTML file.")
+
+
+def build_test_app(
+    file_path: Path,
+    *,
+    bookmark_service: object | None = None,
+) -> FastAPI:
     app = FastAPI()
     app.state.db = FakeDatabase()
+    app.state.ollama_client = FakeOllamaClient()
     app.state.library_service = FakeLibraryService(file_path)
     app.state.chat_service = FakeChatService()
+    app.state.bookmark_service = bookmark_service or FakeBookmarkService()
     app.include_router(api_router)
     return app
 
@@ -220,6 +445,14 @@ def test_api_endpoints_use_app_state_services(tmp_path: Path) -> None:
         folders_response = client.get("/api/library/folders")
         assert folders_response.status_code == 200
         assert folders_response.json()["folders"][0]["name"] == "Finance"
+
+        health_response = client.get("/health_check")
+        assert health_response.status_code == 200
+        assert health_response.json()["ollama"]["status"] == "ok"
+        assert health_response.json()["ollama"]["available_chat_models"] == [
+            "chat-model",
+            "ministral-3:8b",
+        ]
 
         examples_response = client.post("/api/library/examples/sync")
         assert examples_response.status_code == 200
@@ -269,10 +502,20 @@ def test_api_endpoints_use_app_state_services(tmp_path: Path) -> None:
 
         answer = client.post(
             "/api/chat/answers",
-            json={"question": "What renews next?", "folder_names": ["Finance"]},
+            json={
+                "question": "What renews next?",
+                "folder_names": ["Finance"],
+                "model": "ministral-3:8b",
+            },
         )
         assert answer.status_code == 200
         assert answer.json()["answer"] == "Answer for What renews next?"
+        assert app.state.chat_service.answer_calls[-1] == (
+            "What renews next?",
+            ["Finance"],
+            None,
+            "ministral-3:8b",
+        )
 
         answer_error = client.post(
             "/api/chat/answers",
@@ -283,10 +526,83 @@ def test_api_endpoints_use_app_state_services(tmp_path: Path) -> None:
 
         stream_response = client.post(
             "/api/chat/answers/stream",
-            json={"question": "stream me", "folder_names": []},
+            json={
+                "question": "stream me",
+                "folder_names": [],
+                "model": "ministral-3:8b",
+            },
         )
         assert stream_response.status_code == 200
         assert '"type":"delta"' in stream_response.text
+        assert app.state.chat_service.stream_calls[-1] == (
+            "stream me",
+            [],
+            None,
+            "ministral-3:8b",
+        )
+
+        preview_response = client.post(
+            "/api/bookmarks/imports/preview?max_bookmarks=2",
+            files=[
+                (
+                    "bookmark_file",
+                    ("bookmarks.html", b"fake bookmarks payload", "text/html"),
+                )
+            ],
+        )
+        assert preview_response.status_code == 200
+        preview_payload = preview_response.json()
+        assert preview_payload["preview_count"] == 2
+        assert (
+            preview_payload["bookmarks"][0]["url"]
+            == "https://www.systemdesignhandbook.com/guides/coinbase-system-design-interview/"
+        )
+        assert preview_payload["folders"][1]["path"] == [
+            "Bookmarks Bar",
+            "System Design References",
+        ]
+
+        create_import_response = client.post(
+            "/api/bookmarks/imports",
+            data={
+                "selected_folder_paths_json": '[["Bookmarks Bar", "System Design References"]]'
+            },
+            files=[
+                (
+                    "bookmark_file",
+                    ("bookmarks.html", b"fake bookmarks payload", "text/html"),
+                )
+            ],
+        )
+        assert create_import_response.status_code == 201
+        create_import_payload = create_import_response.json()
+        assert create_import_payload["import_run_id"] == "import-run-1"
+        assert create_import_payload["queued_count"] == 2
+        assert create_import_payload["selected_folder_paths"] == [
+            ["Bookmarks Bar", "System Design References"]
+        ]
+
+        execute_import_response = client.post("/api/bookmarks/imports/import-run-1/execute")
+        assert execute_import_response.status_code == 200
+        execute_payload = execute_import_response.json()
+        assert execute_payload["status"] == "completed"
+        assert execute_payload["indexed_count"] == 2
+        assert execute_payload["items"][0]["snapshot_id"] == "snapshot-1"
+        assert app.state.bookmark_service.executed_batches[-1] == 25
+
+        execute_import_batched = client.post(
+            "/api/bookmarks/imports/import-run-1/execute?batch_size=10"
+        )
+        assert execute_import_batched.status_code == 200
+        assert app.state.bookmark_service.executed_batches[-1] == 10
+
+        import_status = client.get("/api/bookmarks/imports/import-run-1")
+        assert import_status.status_code == 200
+        assert import_status.json()["items"][0]["status"] == "indexed"
+        assert import_status.json()["items"][0]["folder_path"] == [
+            "Bookmarks Bar",
+            "System Design References",
+        ]
 
 
 def test_create_app_root_reflects_current_settings(tmp_path: Path, monkeypatch) -> None:
@@ -321,6 +637,71 @@ def test_create_app_root_reflects_current_settings(tmp_path: Path, monkeypatch) 
     assert payload["ollama_embedding_model"] == settings.ollama_embedding_model
 
 
+def test_bookmark_preview_returns_bad_request_for_invalid_html(tmp_path: Path) -> None:
+    file_path = tmp_path / "statement.txt"
+    file_path.write_text("stored text", encoding="utf-8")
+
+    app = build_test_app(file_path, bookmark_service=RejectingBookmarkService())
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/bookmarks/imports/preview?max_bookmarks=2",
+            files=[
+                (
+                    "bookmark_file",
+                    ("bookmarks.html", b"<html></html>", "text/html"),
+                )
+            ],
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "No bookmarks were found in the uploaded bookmark HTML file."
+
+
+def test_bookmark_import_run_returns_not_found_for_unknown_run(tmp_path: Path) -> None:
+    file_path = tmp_path / "statement.txt"
+    file_path.write_text("stored text", encoding="utf-8")
+
+    app = build_test_app(file_path)
+    with TestClient(app) as client:
+        response = client.get("/api/bookmarks/imports/missing")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Bookmark import run not found."
+
+
+def test_bookmark_import_execute_returns_not_found_for_unknown_run(tmp_path: Path) -> None:
+    file_path = tmp_path / "statement.txt"
+    file_path.write_text("stored text", encoding="utf-8")
+
+    app = build_test_app(file_path)
+    with TestClient(app) as client:
+        response = client.post("/api/bookmarks/imports/missing/execute")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Bookmark import run not found."
+
+
+def test_bookmark_import_rejects_invalid_selected_folder_json(tmp_path: Path) -> None:
+    file_path = tmp_path / "statement.txt"
+    file_path.write_text("stored text", encoding="utf-8")
+
+    app = build_test_app(file_path)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/bookmarks/imports",
+            data={"selected_folder_paths_json": "not-json"},
+            files=[
+                (
+                    "bookmark_file",
+                    ("bookmarks.html", b"fake bookmarks payload", "text/html"),
+                )
+            ],
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "selected_folder_paths_json must be valid JSON."
+
+
 def test_dependency_helpers_return_app_state_objects() -> None:
     from fastapi import Request
 
@@ -331,6 +712,7 @@ def test_dependency_helpers_return_app_state_objects() -> None:
     app.state.ollama_client = object()
     app.state.library_service = object()
     app.state.chat_service = object()
+    app.state.bookmark_service = object()
 
     request = Request(
         {
@@ -350,3 +732,4 @@ def test_dependency_helpers_return_app_state_objects() -> None:
     assert deps.get_ollama_client(request) is app.state.ollama_client
     assert deps.get_library_service(request) is app.state.library_service
     assert deps.get_chat_service(request) is app.state.chat_service
+    assert deps.get_bookmark_service(request) is app.state.bookmark_service

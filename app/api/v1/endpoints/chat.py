@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 
 @router.get("/conversations", response_model=ChatConversationListResponse)
-async def list_conversations(chat_service: ChatServiceDep) -> ChatConversationListResponse:
+def list_conversations(chat_service: ChatServiceDep) -> ChatConversationListResponse:
     return chat_service.list_conversations()
 
 
@@ -22,7 +22,7 @@ async def list_conversations(chat_service: ChatServiceDep) -> ChatConversationLi
     "/conversations/{conversation_id}",
     response_model=ChatConversationDetailResponse,
 )
-async def get_conversation(
+def get_conversation(
     conversation_id: str,
     chat_service: ChatServiceDep,
 ) -> ChatConversationDetailResponse:
@@ -36,7 +36,7 @@ async def get_conversation(
     "/conversations/{conversation_id}",
     response_model=ChatConversationListResponse,
 )
-async def delete_conversation(
+def delete_conversation(
     conversation_id: str,
     chat_service: ChatServiceDep,
 ) -> ChatConversationListResponse:
@@ -44,7 +44,7 @@ async def delete_conversation(
 
 
 @router.post("/answers", response_model=ChatResponse)
-async def answer_question(
+def answer_question(
     payload: ChatRequest,
     chat_service: ChatServiceDep,
 ) -> ChatResponse:
@@ -53,13 +53,14 @@ async def answer_question(
             question=payload.question,
             folder_names=payload.folder_names,
             conversation_id=payload.conversation_id,
+            model=payload.model,
         )
     except OllamaServiceError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @router.post("/answers/stream")
-async def answer_question_stream(
+def answer_question_stream(
     payload: ChatRequest,
     chat_service: ChatServiceDep,
 ) -> StreamingResponse:
@@ -68,6 +69,7 @@ async def answer_question_stream(
             question=payload.question,
             folder_names=payload.folder_names,
             conversation_id=payload.conversation_id,
+            model=payload.model,
         ),
         media_type="application/x-ndjson",
     )

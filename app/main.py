@@ -6,7 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
 from app.core.config import settings
 from app.db.connection import DatabaseManager
-from app.repositories import ConversationRepository, DocumentRepository
+from app.repositories import (
+    AuditRepository,
+    BookmarkRepository,
+    ConversationRepository,
+    DocumentRepository,
+)
+from app.services.bookmarks import BookmarkService
 from app.services.chat import ChatService
 from app.services.library import LibraryService
 from app.services.ollama import OllamaClient
@@ -23,6 +29,8 @@ async def lifespan(app: FastAPI):
 
     document_repository = DocumentRepository(database)
     conversation_repository = ConversationRepository(database)
+    audit_repository = AuditRepository(database)
+    bookmark_repository = BookmarkRepository(database)
 
     app.state.library_service = LibraryService(
         document_repository,
@@ -32,9 +40,15 @@ async def lifespan(app: FastAPI):
     )
     app.state.chat_service = ChatService(
         conversation_repository,
+        audit_repository,
         app.state.library_service,
         ollama_client,
     )
+    app.state.bookmark_service = BookmarkService(
+        bookmark_repository,
+        app.state.library_service,
+    )
+    app.state.bookmark_service.backfill_document_sources()
 
     try:
         yield

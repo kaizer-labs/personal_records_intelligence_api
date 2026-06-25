@@ -154,3 +154,4 @@ Those files should refine this guide, not contradict it.
 Current reusable workflow:
 
 - `ai/skills/test-first-development.md`: define scenarios first, write failing tests, then implement backward from the contract
+- `docs/finding-resolution-example.md`: example of resolving a review finding by checking docs, writing test scenarios, implementing the smallest fix, and verifying it

@@ -3,6 +3,7 @@ from urllib.parse import unquote
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.deps import LibraryServiceDep
 from app.schemas.library import FolderListResponse, FolderSyncResponse
@@ -12,12 +13,12 @@ router = APIRouter(prefix="/api/library", tags=["library"])
 
 
 @router.get("/folders", response_model=FolderListResponse)
-async def list_folders(library_service: LibraryServiceDep) -> FolderListResponse:
+def list_folders(library_service: LibraryServiceDep) -> FolderListResponse:
     return library_service.list_folders()
 
 
 @router.post("/examples/sync", response_model=FolderSyncResponse)
-async def sync_examples(library_service: LibraryServiceDep) -> FolderSyncResponse:
+def sync_examples(library_service: LibraryServiceDep) -> FolderSyncResponse:
     return library_service.sync_example_files()
 
 
@@ -39,11 +40,11 @@ async def upload_folder(
             )
         )
 
-    return library_service.sync_browser_uploads(ingest_files)
+    return await run_in_threadpool(library_service.sync_browser_uploads, ingest_files)
 
 
 @router.delete("/documents/{document_id}", response_model=FolderListResponse)
-async def delete_document(
+def delete_document(
     document_id: str,
     library_service: LibraryServiceDep,
 ) -> FolderListResponse:
@@ -51,7 +52,7 @@ async def delete_document(
 
 
 @router.get("/documents/{document_id}/file")
-async def open_document_file(
+def open_document_file(
     document_id: str,
     library_service: LibraryServiceDep,
 ) -> FileResponse:
@@ -67,7 +68,7 @@ async def open_document_file(
 
 
 @router.delete("/folders/{folder_name}", response_model=FolderListResponse)
-async def clear_folder(
+def clear_folder(
     folder_name: str,
     library_service: LibraryServiceDep,
 ) -> FolderListResponse:

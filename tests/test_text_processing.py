@@ -12,6 +12,10 @@ def test_normalize_and_chunk_text() -> None:
 
     split_chunks = tp.chunk_text("Intro\n\n" + ("x" * 25), max_chars=10)
     assert split_chunks == ["Intro", "xxxxxxxxxx", "xxxxxxxxxx", "xxxxx"]
+
+    overlapping = tp.chunk_text("abcdefghijklmnopqrstuvwxyz" * 5, max_chars=80)
+    assert len(overlapping) >= 2
+    assert overlapping[0][-10:] in overlapping[1]
     assert tp.chunk_text("") == []
 
 
@@ -102,3 +106,36 @@ def test_excerpt_and_similarity_helpers() -> None:
     assert tp.cosine_similarity([1.0, 0.0], [1.0, 0.0]) == 1.0
     assert tp.cosine_similarity([1.0], [1.0, 2.0]) == 0.0
     assert tp.cosine_similarity([0.0, 0.0], [1.0, 2.0]) == 0.0
+
+
+def test_extract_readable_html_prefers_article_content() -> None:
+    html = """
+    <html>
+      <head>
+        <title>Top Big Data Interview Questions</title>
+      </head>
+      <body>
+        <header>Sign in Pricing Docs</header>
+        <nav>Menu Toggle Login</nav>
+        <main class="article-body">
+          <article>
+            <h1>Top Big Data Interview Questions</h1>
+            <p>What is Hadoop and when would you use it?</p>
+            <p>How does Spark differ from MapReduce in practice?</p>
+          </article>
+        </main>
+        <footer>Privacy policy</footer>
+      </body>
+    </html>
+    """
+
+    title, text = tp.extract_readable_html(
+        html,
+        fallback_title="fallback-title",
+    )
+
+    assert title == "Top Big Data Interview Questions"
+    assert "What is Hadoop" in text
+    assert "How does Spark differ from MapReduce" in text
+    assert "Menu Toggle Login" not in text
+    assert "Privacy policy" not in text
